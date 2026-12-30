@@ -1,3 +1,4 @@
+use chrono::{Datelike, Timelike};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Seek, Write};
@@ -6,17 +7,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use zip::read::{ZipFile, ZipFileEntry};
 use zip::result::ZipError;
-use zip::write::SimpleFileOptions;
+use zip::write::{FileOptions, FullFileOptions, SimpleFileOptions};
 use zip::{AesMode, CompressionMethod, System, ZipArchive, ZipWriter};
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::zip_names::{EntryNames, decode_entry_names, is_dir_name, needs_utf8_name};
 use crate::formats::{
-    Cancellable, InputFile, InputItem, Inputs, Listed, MAX_LINK_TARGET,
+    Cancellable, InputFile, InputItem, Inputs, ItemKind, Listed, MAX_LINK_TARGET,
     MAX_REFUSALS, PASSWORD_CHECK_LEN, ReadProblem, TargetBudget,
     add_symlink, collect_input_items, entry_refused, refusal,
     is_symlink_mode, make_entry,
-    matches_selection, read_link_target, read_problem, reading_error,
+    matches_selection, read_link_target, read_problem, reading_error, unix_seconds,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, LinkKind, NameEncoding, OperationSummary,
@@ -151,7 +152,7 @@ pub fn create_zip(
     cancel.check()?;
 
     let Inputs { items, total_bytes, mut skipped } = collect_input_items(inputs, output_path, volume_size.is_some())?;
-    let file_count = items.iter().filter(|i| !i.is_dir).count() as u64;
+    let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
     tracker.set_totals(file_count, total_bytes);
 
     let sink = ArchiveSink::create(output_path, volume_size, overwrite)?;
@@ -217,29 +218,47 @@ pub(super) fn write_items(
         };
         cancel.check()?;
         tracker.set_current_file(&item.archive_path);
-        if item.is_dir {
-            writer.add_directory(&item.archive_path, SimpleFileOptions::default())?;
-            continue;
-        }
-        if let Some(SmallFile { data, changed }) = read {
-            writer.start_file(&item.archive_path, file_options)?;
-            let mut tw = TrackedWriter::new(&mut *writer, tracker, cancel);
-            tw.write_all(&data)?;
-            skipped.extend(changed);
-        } else {
-            let mut input = InputFile::open(&item.disk_path)?;
-            let options = file_options.large_file(input.size() > u32::MAX.into());
-            writer.start_file(&item.archive_path, options)?;
-            let mut tw = TrackedWriter::new(&mut *writer, tracker, cancel);
-            let mut buf = vec![0u8; 1024 * 1024];
-            loop {
-                let n = input.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                tw.write_all(&buf[..n])?;
+        let path = item.disk_path.as_path();
+        match &item.kind {
+            ItemKind::Dir => {
+                let options = with_details(SimpleFileOptions::default(), item, item.modified)?;
+                writer.add_directory(&item.archive_path, options)?;
+                continue;
             }
-            input.report_changes(&item.archive_path, skipped)?;
+            ItemKind::Symlink(target) => {
+                let target = target.to_str().ok_or_else(|| {
+                    RustyRarError::InvalidInput(format!(
+                        "the target of the link '{}' is not valid UTF-8",
+                        path.display()
+                    ))
+                })?;
+                let options = with_details(file_options, item, item.modified)?;
+                writer.add_symlink(&item.archive_path, target, options)?;
+            }
+            ItemKind::File => {
+                if let Some(SmallFile { data, modified, changed }) = read {
+                    let options = with_details(file_options, item, modified)?;
+                    writer.start_file(&item.archive_path, options)?;
+                    let mut tw = TrackedWriter::new(&mut *writer, tracker, cancel);
+                    tw.write_all(&data)?;
+                    skipped.extend(changed);
+                } else {
+                    let mut input = InputFile::open(path)?;
+                    let options = with_details(file_options, item, input.modified())?;
+                    let options = options.large_file(input.size() > u32::MAX.into());
+                    writer.start_file(&item.archive_path, options)?;
+                    let mut tw = TrackedWriter::new(&mut *writer, tracker, cancel);
+                    let mut buf = vec![0u8; 1024 * 1024];
+                    loop {
+                        let n = input.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        tw.write_all(&buf[..n])?;
+                    }
+                    input.report_changes(&item.archive_path, skipped)?;
+                }
+            }
         }
         tracker.inc_files(1);
     }
@@ -254,6 +273,7 @@ const MAX_IN_MEMORY: u64 = 128 << 20;
 /// A file that was read completely.
 struct SmallFile {
     data: Vec<u8>,
+    modified: Option<SystemTime>,
     /// The report if it was written to meanwhile.
     changed: Vec<SkippedEntry>,
 }
@@ -281,7 +301,7 @@ fn read_small_files(
     let used = AtomicU64::new(0);
     let read = |item: &InputItem| {
         cancel.check()?;
-        if item.is_dir || item.size > SMALL_FILE {
+        if item.kind != ItemKind::File || item.size > SMALL_FILE {
             return Ok(None);
         }
         let mut input = InputFile::open(&item.disk_path)?;
@@ -293,9 +313,52 @@ fn read_small_files(
         input.read_to_end(&mut data)?;
         let mut changed = Vec::new();
         input.report_changes(&item.archive_path, &mut changed)?;
-        Ok(Some(SmallFile { data, changed }))
+        Ok(Some(SmallFile { data, modified: input.modified(), changed }))
     };
     batch.par_iter().map(read).collect()
+}
+
+/// Add the mode and date of `item` to the options of its entry.
+fn with_details<'k>(
+    mut options: FileOptions<'k, 'static, ()>,
+    item: &InputItem,
+    modified: Option<SystemTime>,
+) -> Result<FullFileOptions<'k, 'static>, RustyRarError> {
+    if let Some(mode) = item.mode {
+        options = options.unix_permissions(mode);
+    }
+    let Some(modified) = modified else {
+        return Ok(options.into_full_options());
+    };
+    // The extended timestamp has no time zone, unlike the DOS date.
+    let seconds = unix_seconds(modified);
+    let timestamp = u32::try_from(seconds).unwrap_or(u32::MAX);
+    Ok(options
+        .last_modified_time(dos_time(seconds))
+        .with_extended_timestamp(Some(timestamp), None, None)?)
+}
+
+/// The DOS date is in local time and holds the years 1980 to 2107.
+fn dos_time(seconds: u64) -> zip::DateTime {
+    // Beyond 2107, and small enough for `chrono`.
+    let seconds = seconds.min(1 << 33) as i64;
+    let Some(utc) = chrono::DateTime::from_timestamp(seconds, 0) else {
+        return zip::DateTime::default();
+    };
+    let time = utc.with_timezone(&chrono::Local).naive_local();
+    if time.year() > 2107 {
+        return zip::DateTime::from_date_and_time(2107, 12, 31, 23, 59, 58).unwrap_or_default();
+    }
+    // Before 1980 this fails, and the default is 1980-01-01.
+    zip::DateTime::from_date_and_time(
+        time.year() as u16,
+        time.month() as u8,
+        time.day() as u8,
+        time.hour() as u8,
+        time.minute() as u8,
+        time.second() as u8,
+    )
+    .unwrap_or_default()
 }
 
 /// Extract a `.zip` (or split `.zip.001`..) archive in parallel using Rayon worker-local `ZipArchive` handles.
@@ -820,7 +883,9 @@ mod tests {
         InputItem {
             disk_path: folder.join(name),
             archive_path: name.to_owned(),
-            is_dir: false,
+            kind: ItemKind::File,
+            mode: None,
+            modified: None,
             size,
         }
     }

@@ -155,6 +155,8 @@ fn extracted_files_inherit_quarantine() {
                 "{format:?} '{untouched}'"
             );
         }
+        let readonly = fs::metadata(dest.join(FILES[1])).unwrap();
+        assert_eq!(readonly.permissions().mode() & 0o777, 0o444, "{format:?}");
     }
 }
 

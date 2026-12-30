@@ -219,7 +219,7 @@ fn create_opts(
     }
 }
 
-/// The formats for several files and folders.
+/// The formats that store permissions, dates and links.
 const DETAIL_FORMATS: [ArchiveFormat; 5] = [
     ArchiveFormat::Zip,
     ArchiveFormat::SevenZ,
@@ -227,6 +227,27 @@ const DETAIL_FORMATS: [ArchiveFormat; 5] = [
     ArchiveFormat::TarGz,
     ArchiveFormat::TarZst,
 ];
+
+/// Only the `tar` of macOS reads 7Z.
+fn system_reads(format: ArchiveFormat) -> bool {
+    format != ArchiveFormat::SevenZ || cfg!(target_os = "macos")
+}
+
+/// Extract with the tool of the system into the new folder `dest`.
+fn system_extract(archive: &Path, format: ArchiveFormat, dest: &Path) {
+    fs::create_dir(dest).unwrap();
+    let mut command = if format == ArchiveFormat::Zip {
+        let mut unzip = Command::new("/usr/bin/unzip");
+        unzip.arg("-q").arg(archive).arg("-d").arg(dest);
+        unzip
+    } else {
+        let mut tar = Command::new("/usr/bin/tar");
+        tar.arg("-xpf").arg(archive).arg("-C").arg(dest);
+        tar
+    };
+    let out = command.output().unwrap();
+    assert!(out.status.success(), "{format:?}: {out:?}");
+}
 
 fn set_date(path: &Path, date: SystemTime) {
     File::options()
@@ -333,6 +354,157 @@ fn wrong_zip_password_leaves_nothing() {
 }
 
 // ---- Archives made by RustyRAR ----
+
+#[test]
+fn created_archives_keep_details() {
+    for (format, password) in [
+        (ArchiveFormat::Zip, None),
+        (ArchiveFormat::Zip, Some("pw")),
+        (ArchiveFormat::SevenZ, Some("pw")),
+        (ArchiveFormat::Tar, None),
+        (ArchiveFormat::TarGz, None),
+        (ArchiveFormat::TarZst, None),
+    ] {
+        let fx = Fixture::new();
+        let src = fx.source();
+        let inputs = ITEMS.map(|name| src.join(name));
+        let name = format!("t.{}", format.extension());
+        let archive = fx.pack_own(&name, format, &inputs, password).unwrap();
+
+        let summary = fx.extract_with(&archive, password, None).unwrap();
+        assert!(
+            summary.skipped.is_empty(),
+            "{format:?}: {:?}",
+            summary.skipped
+        );
+        assert_eq!(fx.names(), ["link", "ro", "run.sh"], "{format:?}");
+        let mut outputs = vec![fx.out()];
+        // `unzip` cannot read AES.
+        if password.is_none() {
+            let dest = fx.path("system");
+            system_extract(&archive, format, &dest);
+            outputs.push(dest);
+        }
+        for dir in outputs {
+            let meta = |name: &str| fs::symlink_metadata(dir.join(name)).unwrap();
+            assert_eq!(meta("run.sh").mode() & 0o7777, 0o755, "{format:?} {dir:?}");
+            assert_eq!(meta("ro").mode() & 0o7777, 0o555, "{format:?} {dir:?}");
+            assert_eq!(meta("run.sh").mtime(), DATE, "{format:?} {dir:?}");
+            assert_eq!(meta("ro").mtime(), DATE, "{format:?} {dir:?}");
+            assert_eq!(
+                fs::read_link(dir.join("link")).unwrap(),
+                Path::new("run.sh")
+            );
+            assert_eq!(fs::read_to_string(dir.join("ro/f.txt")).unwrap(), "inside");
+        }
+    }
+}
+
+#[test]
+fn modes_are_stored_without_special_bits() {
+    let fx = Fixture::new();
+    let src = fx.source();
+    fs::set_permissions(src.join("run.sh"), fs::Permissions::from_mode(0o4755)).unwrap();
+    let inputs = ITEMS.map(|name| src.join(name));
+
+    let archive = fx
+        .pack_own("t.zip", ArchiveFormat::Zip, &inputs, None)
+        .unwrap();
+    let mut zip = zip::ZipArchive::new(File::open(archive).unwrap()).unwrap();
+    for (name, mode) in [("run.sh", 0o100755), ("ro/", 0o040555)] {
+        assert_eq!(zip.by_name(name).unwrap().unix_mode(), Some(mode), "{name}");
+    }
+    let link = zip.by_name("link").unwrap();
+    assert_eq!(link.unix_mode().unwrap() & 0o170000, 0o120000);
+
+    let archive = fx
+        .pack_own("t.tar", ArchiveFormat::Tar, &inputs, None)
+        .unwrap();
+    let mut tar = tar::Archive::new(File::open(archive).unwrap());
+    let mut found = Vec::new();
+    for entry in tar.entries().unwrap() {
+        let header = entry.unwrap().header().clone();
+        if !header.entry_type().is_symlink() {
+            found.push((header.path().unwrap().into_owned(), header.mode().unwrap()));
+        }
+    }
+    found.sort();
+    let expected = [("ro", 0o555), ("ro/f.txt", 0o644), ("run.sh", 0o755)];
+    assert_eq!(
+        found,
+        expected.map(|(name, mode)| (PathBuf::from(name), mode))
+    );
+}
+
+#[test]
+fn folder_link_is_stored_as_a_link() {
+    for (format, password) in DETAIL_FORMATS
+        .map(|format| (format, None))
+        .into_iter()
+        .chain([
+            (ArchiveFormat::Zip, Some("pw")),
+            (ArchiveFormat::SevenZ, Some("pw")),
+        ])
+    {
+        let fx = Fixture::new();
+        let src = fx.path("src");
+        fs::create_dir_all(src.join("real")).unwrap();
+        // Compressed data before the links.
+        fs::write(src.join("real/f.txt"), "text ".repeat(10_000)).unwrap();
+        for (name, target) in [
+            ("d", "real"),
+            ("gone", "nowhere"),
+            ("outside", "../../secret"),
+        ] {
+            symlink(target, src.join(name)).unwrap();
+        }
+        fs::create_dir(fx.path("secret")).unwrap();
+        fs::write(fx.path("secret/s.txt"), "secret").unwrap();
+
+        // The whole folder, and a link that is an input itself.
+        for (input, name) in [(src.clone(), "whole"), (src.join("d"), "single")] {
+            let name = format!("{name}.{}", format.extension());
+            let archive = fx.pack_own(&name, format, &[input], password).unwrap();
+            let listing = list_archive(&archive, password).unwrap();
+            let mut names: Vec<_> = listing.entries.iter().map(|e| e.path.as_str()).collect();
+            names.sort();
+            if name.starts_with("single") {
+                assert_eq!(names, ["d"], "{format:?}");
+                continue;
+            }
+            let expected = [
+                "src",
+                "src/d",
+                "src/gone",
+                "src/outside",
+                "src/real",
+                "src/real/f.txt",
+            ];
+            assert_eq!(names, expected, "{format:?}");
+
+            let summary = fx.extract_with(&archive, password, None).unwrap();
+            assert_eq!(skipped(&summary), ["src/outside"], "{format:?}");
+            fx.assert_link("src/d", "real");
+            fx.assert_link("src/gone", "nowhere");
+            // Apple's `unzip` refuses a link that leads outside, so ZIP is read directly.
+            if format == ArchiveFormat::Zip {
+                let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+                let options =
+                    zip::read::ZipReadOptions::new().password(password.map(str::as_bytes));
+                let mut entry = zip.by_name_with_options("src/outside", options).unwrap();
+                assert_eq!(entry.unix_mode().unwrap() & 0o170000, 0o120000);
+                let mut target = String::new();
+                io::Read::read_to_string(&mut entry, &mut target).unwrap();
+                assert_eq!(target, "../../secret");
+            } else if password.is_none() && system_reads(format) {
+                let dest = fx.path("system");
+                system_extract(&archive, format, &dest);
+                let target = fs::read_link(dest.join("src/outside")).unwrap();
+                assert_eq!(target, Path::new("../../secret"), "{format:?}");
+            }
+        }
+    }
+}
 
 #[test]
 fn a_single_stream_follows_a_linked_input() {
@@ -512,6 +684,33 @@ fn a_file_that_changes_while_it_is_read_is_reported() {
             let len = fs::metadata(job.fx.out().join("a.bin")).unwrap().len();
             assert_eq!(len, first_len(format), "{format:?} {what}");
         }
+    }
+}
+
+/// It was found long before it is read, so the date has to be that of the content.
+#[test]
+fn a_file_gets_the_date_that_it_has_when_it_is_read() {
+    let new = SystemTime::UNIX_EPOCH + Duration::from_secs(DATE as u64 + 1000);
+    for format in [
+        ArchiveFormat::Zip,
+        ArchiveFormat::SevenZ,
+        ArchiveFormat::Tar,
+        ArchiveFormat::TarGz,
+        ArchiveFormat::TarZst,
+    ] {
+        let job = create_while(format, Some(LARGE), move |_, b| set_date(b, new));
+        let summary = job.result.as_ref().unwrap();
+        job.fx.extract(&job.output).unwrap();
+        let date = fs::metadata(job.fx.out().join("b.bin"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(date, new, "{format:?}");
+        assert!(
+            summary.skipped.is_empty(),
+            "{format:?}: {:?}",
+            summary.skipped
+        );
     }
 }
 
@@ -781,6 +980,54 @@ fn a_backslash_in_a_name_is_replaced_and_reported() {
 }
 
 #[test]
+fn progress_reaches_all_files_also_with_links() {
+    for format in CREATE_FORMATS {
+        if matches!(format, ArchiveFormat::Gz | ArchiveFormat::Zst) {
+            continue;
+        }
+        let fx = Fixture::new();
+        let src = fx.source();
+        let last = Arc::new(std::sync::Mutex::new((0, 0)));
+        let seen = last.clone();
+        let tracker = ProgressTracker::new("create", 0, 0, move |ev| {
+            *seen.lock().unwrap() = (ev.files_done, ev.files_total);
+        });
+        let inputs = [src.join("run.sh"), src.join("link")];
+        let opts = create_opts(&fx.path("t"), format, &inputs, None);
+        create_archive(&opts, &tracker, &CancelToken::new()).unwrap();
+        assert_eq!(*last.lock().unwrap(), (2, 2), "{format:?}");
+    }
+}
+
+#[test]
+fn link_targets_are_stored_as_they_are() {
+    let long = format!("{}end/", "a//./".repeat(40));
+    let targets = ["a//b/./c/", "./x", long.as_str()];
+    for format in DETAIL_FORMATS
+        .into_iter()
+        .filter(|format| system_reads(*format))
+    {
+        let fx = Fixture::new();
+        fs::create_dir(fx.path("src")).unwrap();
+        // Also a name that needs the long form, together with a long target.
+        let names = ["1", "2", &"n".repeat(150)];
+        for (name, target) in names.iter().zip(targets) {
+            symlink(target, fx.path("src").join(name)).unwrap();
+        }
+        let output = format!("t.{}", format.extension());
+        let archive = fx
+            .pack_own(&output, format, &[fx.path("src")], None)
+            .unwrap();
+        let dest = fx.path("system");
+        system_extract(&archive, format, &dest);
+        for (name, target) in names.iter().zip(targets) {
+            let found = fs::read_link(dest.join("src").join(name)).unwrap();
+            assert_eq!(found.to_str(), Some(target), "{format:?}");
+        }
+    }
+}
+
+#[test]
 fn a_missing_gz_input_is_named() {
     let fx = Fixture::new();
     for format in [ArchiveFormat::Gz, ArchiveFormat::Zst] {
@@ -788,6 +1035,47 @@ fn a_missing_gz_input_is_named() {
         let message = res.expect_err("missing").to_string();
         assert!(message.contains("absent.txt"), "{format:?}: {message}");
         assert!(message.contains("No such file"), "{format:?}: {message}");
+    }
+}
+
+#[test]
+fn dates_that_do_not_fit_are_clamped() {
+    let year = 365 * 24 * 3600;
+    let early = SystemTime::UNIX_EPOCH - Duration::from_secs(10 * year);
+    let late = SystemTime::UNIX_EPOCH + Duration::from_secs(230 * year);
+    // An odd second, which the DOS date of ZIP cannot hold.
+    let odd = SystemTime::UNIX_EPOCH + Duration::from_secs(DATE as u64 + 1);
+    for format in DETAIL_FORMATS {
+        let fx = Fixture::new();
+        let inputs = [("early", early), ("late", late), ("odd", odd)].map(|(name, date)| {
+            let path = fx.write(name, b"x");
+            set_date(&path, date);
+            path
+        });
+        let name = format!("t.{}", format.extension());
+        let archive = fx.pack_own(&name, format, &inputs, None).unwrap();
+        fx.extract(&archive).unwrap();
+        let date = |name: &str| fs::metadata(fx.out().join(name)).unwrap().mtime();
+        let first = if format == ArchiveFormat::SevenZ {
+            -10 * year as i64
+        } else {
+            0
+        };
+        assert_eq!(date("early"), first, "{format:?}");
+        let last = if format == ArchiveFormat::Zip {
+            i64::from(u32::MAX)
+        } else {
+            230 * year as i64
+        };
+        assert_eq!(date("late"), last, "{format:?}");
+        assert_eq!(date("odd"), DATE + 1, "{format:?}");
+        if format == ArchiveFormat::Zip {
+            let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+            for (name, year) in [("early", 1980), ("late", 2107)] {
+                let dos = zip.by_name(name).unwrap().last_modified().unwrap();
+                assert_eq!(dos.year(), year, "{name}");
+            }
+        }
     }
 }
 

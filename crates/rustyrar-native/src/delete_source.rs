@@ -117,10 +117,12 @@ impl Sources {
         }
         let added = now.keys().filter(|path| !self.entries.contains_key(*path));
         notes.extend(added.map(|path| note(path, "was added meanwhile")));
-        // An archive has a copy of what a link leads to, and a program for RAR gives no notes.
-        let special = |entry: &Entry| matches!(entry.kind, Kind::Link | Kind::Other);
-        let found = self.entries.iter().filter(|(_, entry)| special(entry));
-        notes.extend(found.map(|(path, _)| note(path, "is a link or a special file, and may be stored in another way")));
+        // A program for RAR gives no notes, and only Unix stores a link as one.
+        if sum.format == ArchiveFormat::Rar || cfg!(not(unix)) {
+            let special = |entry: &Entry| matches!(entry.kind, Kind::Link | Kind::Other);
+            let found = self.entries.iter().filter(|(_, entry)| special(entry));
+            notes.extend(found.map(|(path, _)| note(path, "is a link or a special file, and may be stored in another way")));
+        }
         notes
     }
 
@@ -490,13 +492,15 @@ mod tests {
         assert!(fx.record(&["BE\u{301}.ZIP.002"], "b\u{e9}.zip", true).is_err());
     }
 
-    /// It is not in the archive as a link.
+    /// Nothing tells whether that program stores a link as one.
     #[cfg(unix)]
     #[test]
-    fn a_link_keeps_the_sources() {
+    fn a_link_in_a_rar_keeps_the_sources() {
         let fx = Fixture::new(&["src/a.txt"]);
         std::os::unix::fs::symlink("a.txt", fx.path("src/link")).unwrap();
-        let (sources, sum) = fx.pack(|| {});
+        let (sources, mut sum) = fx.pack(|| {});
+        assert_eq!(reasons(&sources, &sum), [""; 0]);
+        sum.format = ArchiveFormat::Rar;
         assert!(reasons(&sources, &sum)[0].contains("link: is a link"));
     }
 }

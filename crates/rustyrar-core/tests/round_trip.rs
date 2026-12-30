@@ -55,7 +55,16 @@ impl Fixture {
             ..Default::default()
         };
         let summary = create_archive(&opts, &ProgressTracker::noop("t"), &CancelToken::new())?;
-        assert!(summary.skipped.is_empty(), "{:?}", summary.skipped);
+        // A note for each link without its target.
+        let noted: Vec<&str> = summary.skipped.iter().map(|note| note.path.as_str()).collect();
+        let expected = match input {
+            "src" if fs::symlink_metadata(self.path("src/to-nothing")).is_ok() => {
+                vec!["src/to-nothing"]
+            }
+            "src" => vec![],
+            link => vec![link.trim_start_matches("src/")],
+        };
+        assert_eq!(noted, expected, "{:?}", summary.skipped);
         Ok(output)
     }
 
@@ -109,67 +118,96 @@ fn expected(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
     owned.collect()
 }
 
-/// The content of a file that a link leads to is packed.
-const PACKED: [(&str, &str); 5] = [
+/// Add links to a folder and to nothing.
+fn with_all_links() -> Fixture {
+    let fx = Fixture::new();
+    symlink("sub", fx.path("src/to-folder")).unwrap();
+    symlink("gone", fx.path("src/to-nothing")).unwrap();
+    fx
+}
+
+const PACKED: [(&str, &str); 7] = [
     ("src", "folder"),
     ("src/a.txt", "first"),
     ("src/sub", "folder"),
     ("src/sub/b.txt", "second"),
-    ("src/to-file", "first"),
+    ("src/to-file", "-> a.txt"),
+    ("src/to-folder", "-> sub"),
+    ("src/to-nothing", "-> gone"),
 ];
 
 #[test]
-fn a_folder_comes_back_with_the_files_that_links_lead_to() {
+fn a_folder_comes_back_with_its_links() {
     for format in FORMATS {
-        let fx = Fixture::new();
+        let fx = with_all_links();
         let archive = fx.pack(format, "src").unwrap();
         assert_eq!(fx.extract(&archive, "out"), expected(&PACKED), "{format:?}");
-        // The link itself is the input.
-        let archive = fx.pack(format, "src/to-file").unwrap();
-        assert_eq!(
-            fx.extract(&archive, "one"),
-            expected(&[("to-file", "first")]),
-            "{format:?}"
-        );
-    }
-}
-
-/// Nothing is left out without a word.
-#[test]
-fn a_link_without_a_file_is_an_error_that_names_it() {
-    for format in FORMATS {
-        for (target, reason) in [("sub", "link to a folder"), ("gone", "No such file")] {
-            let fx = Fixture::new();
-            symlink(target, fx.path("src/other")).unwrap();
-            let message = fx.pack(format, "src").unwrap_err().to_string();
-            assert!(
-                message.contains("src/other") && message.contains(reason),
-                "{format:?}: {message}"
-            );
-            assert!(!fx.path(&format!("t.{}", format.extension())).exists());
+        // A link itself is the input.
+        for (name, target) in [("to-folder", "-> sub"), ("to-nothing", "-> gone")] {
+            let archive = fx.pack(format, &format!("src/{name}")).unwrap();
+            let found = fx.extract(&archive, name);
+            assert_eq!(found, expected(&[(name, target)]), "{format:?}");
         }
     }
 }
 
-/// Unlike one inside a folder. What it leads to is meant.
+/// The creation tells already what will be missing after the extraction, and the reason is the right one.
 #[test]
-fn a_link_to_a_folder_as_the_input_is_followed() {
+fn links_that_do_not_come_back_have_a_note() {
     for format in FORMATS {
-        let fx = Fixture::new();
-        symlink("src/sub", fx.path("link")).unwrap();
-        let archive = fx.pack(format, "link").unwrap();
-        let packed = expected(&[("link", "folder"), ("link/b.txt", "second")]);
-        assert_eq!(fx.extract(&archive, "out"), packed, "{format:?}");
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        for (name, target) in [("abs", "/etc/hosts"), ("circle", "circle"), ("up", "../../../x")] {
+            symlink(target, src.join(name)).unwrap();
+        }
+        let (tracker, cancel) = (ProgressTracker::noop("t"), CancelToken::new());
+        let archive = tmp.path().join("a.zip");
+        let opts = CreateOptions {
+            inputs: vec![src],
+            output_path: archive.clone(),
+            format,
+            ..Default::default()
+        };
+        let texts = |summary: OperationSummary| -> Vec<String> {
+            let mut texts: Vec<_> =
+                summary.skipped.into_iter().map(|n| format!("{}: {}", n.path, n.reason)).collect();
+            texts.sort();
+            texts
+        };
+        let created = texts(create_archive(&opts, &tracker, &cancel).unwrap());
+        let opts = ExtractOptions {
+            archive_path: archive,
+            target: ExtractTarget::Custom(tmp.path().join("out")),
+            password: None,
+            selected_entries: Vec::new(),
+            overwrite: false,
+            name_encoding: Default::default(),
+        };
+        let extracted = texts(extract_archive(&opts, 2, &tracker, &cancel).unwrap());
+        for (found, circle, outside) in [
+            (&created, "leads in a circle", "is outside the archive"),
+            (&extracted, "leads in a circle", "leads outside the destination"),
+        ] {
+            assert_eq!(found.len(), 3, "{format:?}: {found:?}");
+            for (text, (name, reason)) in
+                found.iter().zip([("abs", outside), ("circle", circle), ("up", outside)])
+            {
+                let is_right = text.starts_with(&format!("src/{name}: ")) && text.contains(reason);
+                assert!(is_right, "{format:?}: {text}");
+            }
+        }
     }
 }
 
 #[test]
 fn adding_keeps_what_is_there() {
     for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ] {
-        let fx = Fixture::new();
+        let fx = with_all_links();
         let archive = fx.pack(format, "src").unwrap();
         fx.write("more/c.txt", "third");
         symlink("c.txt", fx.path("more/to-c")).unwrap();
+        symlink("../src", fx.path("more/to-src")).unwrap();
         fx.add(&archive, "more").unwrap();
         // A folder that is there gets the new file.
         fx.write("other/src/d.txt", "fourth");
@@ -178,7 +216,8 @@ fn adding_keeps_what_is_there() {
         all.extend(expected(&[
             ("more", "folder"),
             ("more/c.txt", "third"),
-            ("more/to-c", "third"),
+            ("more/to-c", "-> c.txt"),
+            ("more/to-src", "-> ../src"),
             ("src/d.txt", "fourth"),
         ]));
         assert_eq!(fx.extract(&archive, "out"), all, "{format:?}");
@@ -199,22 +238,14 @@ fn adding_a_file_that_is_there_changes_nothing() {
     }
 }
 
-/// With links that other programs have stored, or names that are the same on many disks.
+/// With a link that leads outside, or names that are the same on many disks.
 #[test]
 fn an_archive_that_would_lose_something_is_not_added_to() {
     let fx = Fixture::new();
-    let mut zip = zip::ZipWriter::new(fs::File::create(fx.path("link.zip")).unwrap());
     let options = zip::write::SimpleFileOptions::default();
-    zip.add_symlink("d/link", "a.txt", options).unwrap();
+    let mut zip = zip::ZipWriter::new(fs::File::create(fx.path("link.zip")).unwrap());
+    zip.add_symlink("d/link", "/etc/hosts", options).unwrap();
     zip.finish().unwrap();
-
-    let mut link = sevenz_rust2::ArchiveEntry::new_file("d/link");
-    link.has_windows_attributes = true;
-    link.windows_attributes = 0x8000 | 0o120_777 << 16;
-    let mut sevenz = sevenz_rust2::ArchiveWriter::create(fx.path("link.7z")).unwrap();
-    sevenz.push_archive_entry(link, Some(&b"a.txt"[..])).unwrap();
-    sevenz.finish().unwrap();
-
     for (name, names) in [("case.zip", ["x/A.txt", "x/a.txt"]), ("form.zip", ["\u{e9}", "e\u{301}"])] {
         let mut zip = zip::ZipWriter::new(fs::File::create(fx.path(name)).unwrap());
         for name in names {
@@ -225,18 +256,15 @@ fn an_archive_that_would_lose_something_is_not_added_to() {
     }
 
     fx.write("more.txt", "more");
-    for name in ["link.zip", "link.7z", "case.zip", "form.zip"] {
+    for name in ["link.zip", "case.zip", "form.zip"] {
         let archive = fx.path(name);
         let before = fs::read(&archive).unwrap();
         let result = fx.add(&archive, "more.txt");
         // Where the disk tells the names apart, nothing is lost.
-        let is_alike = name.starts_with("link") || fx.path("SRC").exists();
+        let is_alike = name == "link.zip" || fx.path("SRC").exists();
         assert_eq!(result.is_err(), is_alike, "{name}: {result:?}");
         if is_alike {
             assert_eq!(fs::read(&archive).unwrap(), before, "{name}");
-        }
-        if name.starts_with("link") {
-            assert!(result.unwrap_err().to_string().contains("'d/link'"), "{name}");
         }
     }
 }

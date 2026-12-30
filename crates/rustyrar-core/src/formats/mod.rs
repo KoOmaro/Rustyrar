@@ -1,4 +1,5 @@
 mod add;
+pub(crate) mod link_notes;
 mod rar_end;
 pub mod rar_fmt;
 pub mod sevenz_fmt;
@@ -60,8 +61,61 @@ pub(crate) fn archive_note(archive: &Path, reason: &str) -> SkippedEntry {
 pub struct InputItem {
     pub disk_path: PathBuf,
     pub archive_path: String,
-    pub is_dir: bool,
+    pub kind: ItemKind,
+    /// The Unix file type and permissions, without the set-ID and sticky bits.
+    pub mode: Option<u32>,
+    pub modified: Option<SystemTime>,
     pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemKind {
+    File,
+    Dir,
+    /// A symbolic link with its target. Only on Unix, other systems pack what it points to.
+    Symlink(PathBuf),
+}
+
+impl InputItem {
+    pub fn is_dir(&self) -> bool {
+        self.kind == ItemKind::Dir
+    }
+
+    /// `meta` must not follow a link, on Unix.
+    fn new(
+        disk_path: &Path,
+        archive_path: String,
+        meta: &fs::Metadata,
+    ) -> Result<Self, RustyRarError> {
+        let kind = if meta.is_dir() {
+            ItemKind::Dir
+        } else if cfg!(unix) && meta.is_symlink() {
+            let target = fs::read_link(disk_path).map_err(|e| input_error(disk_path, e))?;
+            ItemKind::Symlink(target)
+        } else {
+            ItemKind::File
+        };
+        #[cfg(unix)]
+        let mode = Some(std::os::unix::fs::MetadataExt::mode(meta) & 0o170_777);
+        #[cfg(not(unix))]
+        let mode = None;
+        Ok(Self {
+            disk_path: disk_path.to_path_buf(),
+            archive_path,
+            size: if kind == ItemKind::File { meta.len() } else { 0 },
+            kind,
+            mode,
+            modified: modified_as_packed(disk_path, meta),
+        })
+    }
+}
+
+/// The date to store. Where links are followed, it is that of the target, like the content.
+fn modified_as_packed(path: &Path, meta: &fs::Metadata) -> Option<SystemTime> {
+    if cfg!(not(unix)) && meta.is_symlink() {
+        return fs::metadata(path).ok()?.modified().ok();
+    }
+    meta.modified().ok()
 }
 
 /// An error about an input, with its name.
@@ -113,6 +167,11 @@ impl InputFile {
     /// The size when the file was opened.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// The date when the file was opened. It belongs to what is read, unlike that of the item.
+    pub fn modified(&self) -> Option<SystemTime> {
+        self.modified
     }
 
     pub fn metadata(&self) -> io::Result<fs::Metadata> {
@@ -231,21 +290,7 @@ impl Collector {
         if archive_path.is_empty() {
             return Ok(());
         }
-        // What a link leads to is packed in its place, if that is a file.
-        let followed;
-        let meta = if meta.is_symlink() {
-            followed = fs::metadata(path).map_err(|e| input_error(path, e))?;
-            if followed.is_dir() {
-                return Err(RustyRarError::InvalidInput(format!(
-                    "'{}' is a link to a folder, which cannot be packed",
-                    path.display()
-                )));
-            }
-            &followed
-        } else {
-            meta
-        };
-        if cfg!(unix) && !(meta.is_file() || meta.is_dir()) {
+        if cfg!(unix) && !(meta.is_file() || meta.is_dir() || meta.is_symlink()) {
             report(&mut self.skipped, &archive_path, "not a regular file");
             return Ok(());
         }
@@ -272,26 +317,21 @@ impl Collector {
             let original = relative.to_string_lossy();
             report(&mut self.skipped, &original, format!("stored as \"{archive_path}\""));
         }
-        let is_dir = meta.is_dir();
-        let size = if is_dir { 0 } else { meta.len() };
-        self.total_bytes = self.total_bytes.saturating_add(size);
-        self.items.push(InputItem {
-            disk_path: path.to_path_buf(),
-            archive_path,
-            is_dir,
-            size,
-        });
+        let item = InputItem::new(path, archive_path, meta)?;
+        self.total_bytes = self.total_bytes.saturating_add(item.size);
+        self.items.push(item);
         Ok(())
     }
 }
 
 /// Recursively scan input paths with `walkdir` into clean relative archive entries.
 ///
-/// A link to a file is packed as that file. One to a folder is followed only if it is an input itself,
-/// and an error inside a folder.
+/// Links are not followed, also when one is an input itself.
 ///
 /// An older archive at `output_path`, or its volumes with `split`, is skipped when it is inside one
 /// of the input folders, so it is not packed into the archive that replaces it.
+///
+/// A link that leads to nothing in the new archive is in it, but gets a note.
 pub fn collect_input_items(
     inputs: &[PathBuf],
     output_path: &Path,
@@ -309,7 +349,12 @@ pub fn collect_input_items(
     let mut found = Collector::default();
 
     for raw_input in inputs {
-        let meta = fs::metadata(raw_input).map_err(|e| match e.kind() {
+        let meta = if cfg!(unix) {
+            fs::symlink_metadata(raw_input)
+        } else {
+            fs::metadata(raw_input)
+        };
+        let meta = meta.map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => RustyRarError::InvalidInput(format!(
                 "input path does not exist: {}",
                 raw_input.display()
@@ -319,7 +364,7 @@ pub fn collect_input_items(
 
         let base_parent = raw_input.parent().unwrap_or_else(|| Path::new(""));
         if !meta.is_dir() {
-            if inputs.len() == 1 && !meta.is_file() {
+            if inputs.len() == 1 && !(meta.is_file() || meta.is_symlink()) {
                 return Err(not_a_regular_file(raw_input));
             }
             let file_name = raw_input
@@ -343,6 +388,7 @@ pub fn collect_input_items(
                 .path()
                 .strip_prefix(base_parent)
                 .unwrap_or(entry.path());
+            // Where links are followed, the input itself can be one.
             if entry.depth() == 0 {
                 found.add(entry.path(), relative, &meta)?;
                 continue;
@@ -363,6 +409,7 @@ pub fn collect_input_items(
         return Err(RustyRarError::InvalidInput(message));
     }
 
+    link_notes::report_links(&found.items, &mut found.skipped);
     Ok(Inputs {
         items: found.items,
         total_bytes: found.total_bytes,
