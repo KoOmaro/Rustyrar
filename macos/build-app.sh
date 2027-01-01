@@ -133,12 +133,22 @@ else
     -o "$APPEX_DIR/Contents/MacOS/$APPEX_NAME"
 fi
 
-echo "==> Ad-hoc signing extension and app bundle..."
-codesign --force --sign - \
-  --entitlements "$SCRIPT_DIR/FinderSync/FinderSync.entitlements" \
-  "$APPEX_DIR"
+SIGN_IDENTITY="${RUSTYRAR_SIGN_IDENTITY:-}"
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "==> Signing extension and app bundle with identity: $SIGN_IDENTITY"
+  codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp \
+    --entitlements "$SCRIPT_DIR/FinderSync/FinderSync.entitlements" \
+    "$APPEX_DIR"
 
-codesign --force --sign - "$OUT_APP"
+  codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp "$OUT_APP"
+else
+  echo "==> Ad-hoc signing extension and app bundle..."
+  codesign --force --sign - \
+    --entitlements "$SCRIPT_DIR/FinderSync/FinderSync.entitlements" \
+    "$APPEX_DIR"
+
+  codesign --force --sign - "$OUT_APP"
+fi
 
 echo "==> Done: $OUT_APP"
 echo ""

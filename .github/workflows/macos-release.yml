@@ -16,6 +16,21 @@ permissions:
 jobs:
   build-macos:
     runs-on: macos-latest
+    # Optional Apple signing and notarization. If these secrets are not set,
+    # the build uses an ad-hoc signature and skips notarization.
+    #   MACOS_CERTIFICATE            base64 of a .p12 (Developer ID Application)
+    #   MACOS_CERTIFICATE_PASSWORD   password of the .p12
+    #   MACOS_SIGN_IDENTITY          certificate name, e.g. "Developer ID Application: Name (TEAMID)"
+    #   MACOS_NOTARY_APPLE_ID        Apple ID for notarization
+    #   MACOS_NOTARY_TEAM_ID         Apple team ID
+    #   MACOS_NOTARY_PASSWORD        app-specific password for the Apple ID
+    env:
+      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+      MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+      MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
     steps:
       - name: Resolve target release tag
         id: tag
@@ -52,10 +67,41 @@ jobs:
           VER="${VER#v}"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
+      - name: Import signing certificate (if configured)
+        if: env.MACOS_CERTIFICATE != '' && env.MACOS_SIGN_IDENTITY != ''
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          echo -n "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/cert.p12" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: \
+            -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+
       - name: Build RustyRAR.app with Finder Sync Extension (Universal)
+        env:
+          RUSTYRAR_SIGN_IDENTITY: ${{ env.MACOS_SIGN_IDENTITY }}
         run: |
           chmod +x macos/build-app.sh
           ./macos/build-app.sh --universal
+
+      - name: Notarize app bundle (if configured)
+        if: env.MACOS_SIGN_IDENTITY != '' && env.MACOS_NOTARY_APPLE_ID != '' && env.MACOS_NOTARY_TEAM_ID != '' && env.MACOS_NOTARY_PASSWORD != ''
+        run: |
+          APP="crates/rustyrar-native/target/release/RustyRAR.app"
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/RustyRAR.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/RustyRAR.zip" \
+            --apple-id "$MACOS_NOTARY_APPLE_ID" \
+            --team-id "$MACOS_NOTARY_TEAM_ID" \
+            --password "$MACOS_NOTARY_PASSWORD" \
+            --wait
+          xcrun stapler staple "$APP"
+          xcrun stapler validate "$APP"
 
       - name: Package DMG
         run: |
@@ -71,6 +117,20 @@ jobs:
             "target/release/RustyRAR-v${VER}-macos-universal.dmg"
           rm -rf "$STAGING"
           cp "target/release/RustyRAR-v${VER}-macos-universal.dmg" "target/release/RustyRAR-macos-universal.dmg"
+
+      - name: Notarize DMG (if configured)
+        if: env.MACOS_SIGN_IDENTITY != '' && env.MACOS_NOTARY_APPLE_ID != '' && env.MACOS_NOTARY_TEAM_ID != '' && env.MACOS_NOTARY_PASSWORD != ''
+        run: |
+          VER="${{ steps.version.outputs.version }}"
+          DMG="target/release/RustyRAR-v${VER}-macos-universal.dmg"
+          xcrun notarytool submit "$DMG" \
+            --apple-id "$MACOS_NOTARY_APPLE_ID" \
+            --team-id "$MACOS_NOTARY_TEAM_ID" \
+            --password "$MACOS_NOTARY_PASSWORD" \
+            --wait
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+          cp "$DMG" "target/release/RustyRAR-macos-universal.dmg"
 
       - name: Attach DMG to release
         env:
@@ -93,3 +153,7 @@ jobs:
           cd /tmp/relassets
           sha256sum * > SHA256SUMS.txt
           gh release upload "$TAG" --repo "${{ github.repository }}" SHA256SUMS.txt --clobber
+
+      - name: Remove signing keychain (if configured)
+        if: always() && env.MACOS_CERTIFICATE != '' && env.MACOS_SIGN_IDENTITY != ''
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
