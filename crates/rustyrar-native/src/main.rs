@@ -90,10 +90,10 @@ enum DragOutAction {
 }
 
 #[cfg(windows)]
-fn next_drag_out_action(busy: bool, button_down: bool) -> DragOutAction {
+fn next_drag_out_action(busy: bool, wants_drag: bool, button_down: bool) -> DragOutAction {
     if busy {
         DragOutAction::Wait
-    } else if button_down {
+    } else if wants_drag && button_down {
         DragOutAction::StartDrag
     } else {
         DragOutAction::CopyToClipboard
@@ -173,6 +173,8 @@ enum Action {
     ClearView,
     #[cfg(windows)]
     DragOut,
+    #[cfg(windows)]
+    CopyOut,
 }
 
 /// Segoe UI keeps room under the letters, so centred text looks low. This moves every glyph up by
@@ -841,6 +843,8 @@ struct RustyRarApp {
     quick_close_delay_secs: u64,
     /// True while the drag-out extraction runs and its progress window shows.
     drag_out_active: bool,
+    /// True when the request came from a row drag, not from Copy or Ctrl+C.
+    drag_out_wants_drag: bool,
     /// Reads an archive in a background thread, so the window keeps drawing.
     open_rx: Option<std::sync::mpsc::Receiver<Result<ArchiveListing, String>>>,
     open_path: Option<PathBuf>,
@@ -966,6 +970,7 @@ impl RustyRarApp {
             quick_close_at: None,
             quick_close_delay_secs: Self::load_quick_close_delay(),
             drag_out_active: false,
+            drag_out_wants_drag: false,
             open_rx: None,
             open_path: None,
             open_then_extract: false,
@@ -1551,7 +1556,7 @@ impl RustyRarApp {
     }
 
     #[cfg(windows)]
-    fn start_drag_out(&mut self, archive_path: PathBuf) {
+    fn start_drag_out(&mut self, archive_path: PathBuf, wants_drag: bool) {
         // One drag at a time: a second request would replace the cancel token.
         if self.drag_out_active {
             return;
@@ -1580,6 +1585,7 @@ impl RustyRarApp {
 
         self.cancel = CancelToken::new();
         self.drag_out_active = true;
+        self.drag_out_wants_drag = wants_drag;
         let cancel = self.cancel.clone();
         let shared = self.shared.clone();
         let password = if self.archive_password.is_empty() { None } else { Some(self.archive_password.clone()) };
@@ -1654,7 +1660,7 @@ impl RustyRarApp {
             (s.busy, s.drag_out_files.clone(), s.status.clone())
         };
         let holding = drag_out::primary_button_down();
-        let next = next_drag_out_action(busy, holding);
+        let next = next_drag_out_action(busy, self.drag_out_wants_drag, holding);
         if next == DragOutAction::Wait {
             ctx.request_repaint();
             return;
@@ -2719,7 +2725,9 @@ impl RustyRarApp {
                 self.go_to_dir(String::new());
             }
             #[cfg(windows)]
-            (Action::DragOut, Some(a)) => self.start_drag_out(a),
+            (Action::DragOut, Some(a)) => self.start_drag_out(a, true),
+            #[cfg(windows)]
+            (Action::CopyOut, Some(a)) => self.start_drag_out(a, false),
             _ => {}
         }
     }
@@ -3018,7 +3026,7 @@ impl RustyRarApp {
             if !self.selected.is_empty()
                 && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
             {
-                action = Some(Action::DragOut);
+                action = Some(Action::CopyOut);
             }
         }
 
@@ -3157,7 +3165,7 @@ impl RustyRarApp {
                             .clicked()
                         {
                             ui.close_menu();
-                            action = Some(Action::DragOut);
+                            action = Some(Action::CopyOut);
                         }
                     });
                     // The full name only matters when the column cuts it.
@@ -5514,36 +5522,44 @@ mod drag_out_state_tests {
     #[test]
     fn next_action_waits_while_busy() {
         use super::{next_drag_out_action, DragOutAction};
-        assert_eq!(next_drag_out_action(true, true), DragOutAction::Wait);
-        assert_eq!(next_drag_out_action(true, false), DragOutAction::Wait);
+        assert_eq!(next_drag_out_action(true, true, true), DragOutAction::Wait);
+        assert_eq!(next_drag_out_action(true, false, true), DragOutAction::Wait);
     }
 
     #[cfg(windows)]
     #[test]
     fn next_action_starts_drag_when_ready_and_button_held() {
         use super::{next_drag_out_action, DragOutAction};
-        assert_eq!(next_drag_out_action(false, true), DragOutAction::StartDrag);
+        assert_eq!(next_drag_out_action(false, true, true), DragOutAction::StartDrag);
     }
 
     #[cfg(windows)]
     #[test]
     fn next_action_copies_to_clipboard_when_button_released() {
         use super::{next_drag_out_action, DragOutAction};
-        assert_eq!(next_drag_out_action(false, false), DragOutAction::CopyToClipboard);
+        assert_eq!(next_drag_out_action(false, true, false), DragOutAction::CopyToClipboard);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn next_action_keeps_copy_requests_on_the_clipboard() {
+        use super::{next_drag_out_action, DragOutAction};
+        assert_eq!(next_drag_out_action(false, false, true), DragOutAction::CopyToClipboard);
     }
 
     #[test]
     fn own_drag_drop_ignores_active_drag_and_temp_paths() {
-        let root = Path::new(r"C:\Temp\RustyRAR\drag");
-        let inside = Path::new(r"C:\Temp\RustyRAR\drag\1234\file.zip");
-        let outside = Path::new(r"C:\Users\alice\Downloads\archive.zip");
-        assert!(is_own_drag_drop(inside, root, false));
-        assert!(is_own_drag_drop(outside, root, true));
-        assert!(!is_own_drag_drop(outside, root, false));
+        let root = std::env::temp_dir().join("RustyRAR").join("drag");
+        let inside = root.join("1234").join("file.zip");
+        let outside = std::env::temp_dir().join("archive.zip");
+        assert!(is_own_drag_drop(&inside, &root, false));
+        assert!(is_own_drag_drop(&outside, &root, true));
+        assert!(!is_own_drag_drop(&outside, &root, false));
         #[cfg(windows)]
         {
+            let win_root = Path::new(r"C:\Temp\RustyRAR\drag");
             let diff_case = Path::new(r"c:\temp\rustyrar\drag\1234\file.zip");
-            assert!(is_own_drag_drop(diff_case, root, false));
+            assert!(is_own_drag_drop(diff_case, win_root, false));
         }
     }
 }

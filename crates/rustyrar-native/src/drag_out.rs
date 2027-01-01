@@ -26,6 +26,8 @@ const DRAGDROP_S_CANCEL: HResult = 0x0004_0101;
 const DRAGDROP_S_USEDEFAULTCURSORS: HResult = 0x0004_0102;
 const CF_HDROP: u16 = 15;
 const TYMED_HGLOBAL: u32 = 1;
+const DVASPECT_CONTENT: u32 = 1;
+const DATADIR_GET: u32 = 1;
 const DROPEFFECT_COPY: u32 = 1;
 const MK_LBUTTON: u32 = 1;
 const GMEM_MOVEABLE_ZEROINIT: u32 = 0x0042;
@@ -264,14 +266,26 @@ unsafe extern "system" fn data_set_data(
 
 unsafe extern "system" fn data_enum_format_etc(
     _this: *mut c_void,
-    _direction: u32,
+    direction: u32,
     out: *mut *mut c_void,
 ) -> HResult {
     if !out.is_null() {
         // SAFETY: checked above.
         unsafe { *out = std::ptr::null_mut() };
     }
-    E_NOTIMPL
+    if out.is_null() || direction != DATADIR_GET {
+        return E_NOTIMPL;
+    }
+    // Drop targets like Explorer list the formats to find CF_HDROP.
+    let format = FormatEtc {
+        cf_format: CF_HDROP,
+        ptd: std::ptr::null(),
+        dw_aspect: DVASPECT_CONTENT,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL,
+    };
+    // SAFETY: `format` is valid for this call, and `out` is a writable slot.
+    unsafe { SHCreateStdEnumFmtEtc(1, &format, out) }
 }
 
 unsafe extern "system" fn data_advise(
@@ -393,6 +407,15 @@ unsafe extern "system" {
         pdropsource: *mut c_void,
         dwokeffects: u32,
         pdweffect: *mut u32,
+    ) -> HResult;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHCreateStdEnumFmtEtc(
+        cfmt: u32,
+        apfmt: *const FormatEtc,
+        ppenum: *mut *mut c_void,
     ) -> HResult;
 }
 
