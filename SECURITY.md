@@ -101,7 +101,7 @@ Security researchers should pay particular attention to:
 
 ## Antivirus warnings (false positives)
 
-The Windows RustyRAR binaries are **not code-signed yet**. Some antivirus products block them, and a few send a warning about the updater. The macOS DMG has only an ad-hoc signature unless the release secrets are set. With the Apple secrets, the release workflow signs the app with a Developer ID certificate and notarizes it.
+The Windows RustyRAR binaries are **not code-signed yet**. Some antivirus products block them, and a few send a warning about the updater. The macOS DMG has only an ad-hoc signature unless the release secrets are set. With the Apple secrets, the release workflow signs the app with a Developer ID certificate and notarizes it. See [docs/macos-signing.md](docs/macos-signing.md) for the setup steps.
 
 The updater works like a normal desktop program since v0.3.13:
 
