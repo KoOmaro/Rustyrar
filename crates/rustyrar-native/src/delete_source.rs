@@ -117,8 +117,10 @@ impl Sources {
         }
         let added = now.keys().filter(|path| !self.entries.contains_key(*path));
         notes.extend(added.map(|path| note(path, "was added meanwhile")));
-        // A program for RAR gives no notes, and only Unix stores a link as one.
-        if sum.format == ArchiveFormat::Rar || cfg!(not(unix)) {
+        // A program for RAR gives no notes, GZ and ZST have only what a link leads to, and only Unix
+        // stores a link as one.
+        let without_links = [ArchiveFormat::Rar, ArchiveFormat::Gz, ArchiveFormat::Zst];
+        if without_links.contains(&sum.format) || cfg!(not(unix)) {
             let special = |entry: &Entry| matches!(entry.kind, Kind::Link | Kind::Other);
             let found = self.entries.iter().filter(|(_, entry)| special(entry));
             notes.extend(found.map(|(path, _)| note(path, "is a link or a special file, and may be stored in another way")));
@@ -495,12 +497,14 @@ mod tests {
     /// Nothing tells whether that program stores a link as one.
     #[cfg(unix)]
     #[test]
-    fn a_link_in_a_rar_keeps_the_sources() {
+    fn a_link_keeps_the_sources_if_the_format_has_none() {
         let fx = Fixture::new(&["src/a.txt"]);
         std::os::unix::fs::symlink("a.txt", fx.path("src/link")).unwrap();
         let (sources, mut sum) = fx.pack(|| {});
         assert_eq!(reasons(&sources, &sum), [""; 0]);
-        sum.format = ArchiveFormat::Rar;
-        assert!(reasons(&sources, &sum)[0].contains("link: is a link"));
+        for format in [ArchiveFormat::Rar, ArchiveFormat::Gz, ArchiveFormat::Zst] {
+            sum.format = format;
+            assert!(reasons(&sources, &sum)[0].contains("link: is a link"), "{format:?}");
+        }
     }
 }

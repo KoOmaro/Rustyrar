@@ -347,6 +347,9 @@ pub fn write_tar_items<W: Write>(
             ItemKind::Symlink(target) => {
                 let meta = fs::symlink_metadata(path).map_err(failed)?;
                 let mut header = tar_header(&meta, item, item.modified);
+                // Also if something else has taken its place meanwhile.
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
                 append_symlink(builder, &mut header, &item.archive_path, target)?;
                 tracker.inc_files(1);
             }
@@ -810,5 +813,43 @@ mod tests {
         damaged[second - 3 - 8] ^= 1;
         let reader = open(&damaged, usize::MAX, io::ErrorKind::Other);
         fails_for_good(reader, "damaged".to_owned());
+    }
+
+    /// It stays a link in the archive, and what comes after it can be read.
+    #[test]
+    fn a_link_that_becomes_a_file_does_no_harm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a");
+        fs::write(&path, [b'x'; 1000]).unwrap();
+        let item = |name: &str, kind| InputItem {
+            disk_path: path.clone(),
+            archive_path: name.to_owned(),
+            kind,
+            mode: None,
+            modified: None,
+            size: 0,
+        };
+        let items = [item("link", ItemKind::Symlink("target".into())), item("file", ItemKind::File)];
+        let mut builder = Builder::new(Vec::new());
+        let (tracker, cancel) = (ProgressTracker::noop("t"), CancelToken::new());
+        write_tar_items(&mut builder, &items, &mut Vec::new(), &tracker, &cancel).unwrap();
+
+        let data = builder.into_inner().unwrap();
+        let mut archive = tar::Archive::new(&data[..]);
+        let found: Vec<_> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.path().unwrap().into_owned(), entry.header().entry_type(), entry.size())
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("link".into(), tar::EntryType::Symlink, 0),
+                ("file".into(), tar::EntryType::Regular, 1000)
+            ]
+        );
     }
 }
