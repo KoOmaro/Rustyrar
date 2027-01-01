@@ -23,12 +23,17 @@ const DV_E_FORMATETC: HResult = 0x8004_0064u32 as i32;
 const E_OUTOFMEMORY: HResult = 0x8007_000Eu32 as i32;
 const DRAGDROP_S_DROP: HResult = 0x0004_0100;
 const DRAGDROP_S_CANCEL: HResult = 0x0004_0101;
+const DRAGDROP_S_USEDEFAULTCURSORS: HResult = 0x0004_0102;
 const CF_HDROP: u16 = 15;
 const TYMED_HGLOBAL: u32 = 1;
+const DVASPECT_CONTENT: u32 = 1;
+const DATADIR_GET: u32 = 1;
 const DROPEFFECT_COPY: u32 = 1;
-const DROPEFFECT_MOVE: u32 = 2;
 const MK_LBUTTON: u32 = 1;
 const GMEM_MOVEABLE_ZEROINIT: u32 = 0x0042;
+const SM_SWAPBUTTON: i32 = 23;
+const VK_LBUTTON: i32 = 0x01;
+const VK_RBUTTON: i32 = 0x02;
 
 #[repr(C)]
 struct FormatEtc {
@@ -134,6 +139,14 @@ fn query_continue_result(escape_pressed: bool, left_button_down: bool) -> HResul
     }
 }
 
+fn format_supported(format: &FormatEtc) -> bool {
+    format.cf_format == CF_HDROP && (format.tymed & TYMED_HGLOBAL) != 0
+}
+
+fn is_key_state_down(state: i16) -> bool {
+    state < 0
+}
+
 // IDataObject
 
 unsafe extern "system" fn data_query_interface(
@@ -191,7 +204,7 @@ unsafe extern "system" fn data_get_data(
     }
     // SAFETY: COM gives valid pointers, and `this` is a live DataObject.
     let wanted = unsafe { &*format };
-    if wanted.cf_format != CF_HDROP || wanted.tymed != TYMED_HGLOBAL {
+    if !format_supported(wanted) {
         return DV_E_FORMATETC;
     }
     let object = unsafe { &*(this.cast::<DataObject>()) };
@@ -227,7 +240,7 @@ unsafe extern "system" fn data_query_get_data(
     }
     // SAFETY: checked above.
     let wanted = unsafe { &*format };
-    if wanted.cf_format == CF_HDROP && wanted.tymed == TYMED_HGLOBAL {
+    if format_supported(wanted) {
         S_OK
     } else {
         DV_E_FORMATETC
@@ -253,14 +266,26 @@ unsafe extern "system" fn data_set_data(
 
 unsafe extern "system" fn data_enum_format_etc(
     _this: *mut c_void,
-    _direction: u32,
+    direction: u32,
     out: *mut *mut c_void,
 ) -> HResult {
     if !out.is_null() {
         // SAFETY: checked above.
         unsafe { *out = std::ptr::null_mut() };
     }
-    E_NOTIMPL
+    if out.is_null() || direction != DATADIR_GET {
+        return E_NOTIMPL;
+    }
+    // Drop targets like Explorer list the formats to find CF_HDROP.
+    let format = FormatEtc {
+        cf_format: CF_HDROP,
+        ptd: std::ptr::null(),
+        dw_aspect: DVASPECT_CONTENT,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL,
+    };
+    // SAFETY: `format` is valid for this call, and `out` is a writable slot.
+    unsafe { SHCreateStdEnumFmtEtc(1, &format, out) }
 }
 
 unsafe extern "system" fn data_advise(
@@ -362,7 +387,7 @@ unsafe extern "system" fn drop_source_give_feedback(
     _this: *mut c_void,
     _effect: u32,
 ) -> HResult {
-    0x0004_0100 // DRAGDROP_S_USEDEFAULTCURSORS
+    DRAGDROP_S_USEDEFAULTCURSORS
 }
 
 static DROP_SOURCE_VTABLE: IDropSourceVtbl = IDropSourceVtbl {
@@ -385,12 +410,36 @@ unsafe extern "system" {
     ) -> HResult;
 }
 
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHCreateStdEnumFmtEtc(
+        cfmt: u32,
+        apfmt: *const FormatEtc,
+        ppenum: *mut *mut c_void,
+    ) -> HResult;
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
     fn CloseClipboard() -> i32;
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+    fn GetSystemMetrics(index: i32) -> i32;
+}
+
+/// Returns `true` when the primary mouse button is currently held down.
+pub fn primary_button_down() -> bool {
+    // SAFETY: both Win32 calls take plain integer constants and have no pointer args.
+    unsafe {
+        let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        is_key_state_down(GetAsyncKeyState(vk))
+    }
 }
 
 #[link(name = "kernel32")]
@@ -452,7 +501,8 @@ fn make_hdrop(paths: &[PathBuf]) -> Result<Vec<u8>, String> {
     };
     data.extend_from_slice(header_bytes);
     for path in paths {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let normalized: PathBuf = path.components().collect();
+        let wide: Vec<u16> = normalized.as_os_str().encode_wide().chain([0]).collect();
         for unit in wide {
             data.extend_from_slice(&unit.to_le_bytes());
         }
@@ -535,12 +585,7 @@ pub fn do_drag(paths: &[PathBuf]) -> Result<bool, String> {
         .cast::<c_void>();
 
         let mut effect = 0;
-        let result = DoDragDrop(
-            data_object,
-            source,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE,
-            &mut effect,
-        );
+        let result = DoDragDrop(data_object, source, DROPEFFECT_COPY, &mut effect);
 
         data_release(data_object);
         drop_source_release(source);
@@ -556,7 +601,52 @@ pub fn do_drag(paths: &[PathBuf]) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK, make_hdrop, query_continue_result};
+    use super::{
+        CF_HDROP, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, FormatEtc,
+        S_OK, TYMED_HGLOBAL, drop_source_give_feedback, format_supported, is_key_state_down,
+        make_hdrop, query_continue_result,
+    };
+
+    #[test]
+    fn give_feedback_returns_use_default_cursors() {
+        let res = unsafe { drop_source_give_feedback(std::ptr::null_mut(), 0) };
+        assert_eq!(res, DRAGDROP_S_USEDEFAULTCURSORS);
+        assert_ne!(res, DRAGDROP_S_DROP);
+    }
+
+    #[test]
+    fn format_supported_accepts_hglobal_bitmask() {
+        let fmt = |cf_format, tymed| FormatEtc {
+            cf_format,
+            ptd: std::ptr::null(),
+            dw_aspect: 1,
+            lindex: -1,
+            tymed,
+        };
+        assert!(format_supported(&fmt(CF_HDROP, TYMED_HGLOBAL)));
+        assert!(format_supported(&fmt(CF_HDROP, TYMED_HGLOBAL | 4)));
+        assert!(!format_supported(&fmt(CF_HDROP, 4)));
+        assert!(!format_supported(&fmt(CF_HDROP + 1, TYMED_HGLOBAL)));
+    }
+
+    #[test]
+    fn key_state_high_bit_means_button_down() {
+        assert!(is_key_state_down(-32768));
+        assert!(is_key_state_down(-32767));
+        assert!(!is_key_state_down(0));
+        assert!(!is_key_state_down(1));
+    }
+
+    #[test]
+    fn hdrop_normalizes_forward_slashes() {
+        let bytes = make_hdrop(&[std::path::PathBuf::from(r"C:\Temp/sub/file.txt")]).unwrap();
+        let head = std::mem::size_of::<super::DropFiles>();
+        let units: Vec<u16> = bytes[head..bytes.len() - 4]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), r"C:\Temp\sub\file.txt");
+    }
 
     #[test]
     fn escape_cancels_drag() {
