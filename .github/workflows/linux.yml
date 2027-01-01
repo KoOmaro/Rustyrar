@@ -144,7 +144,11 @@ jobs:
           set -euo pipefail
           cd dist/linux
           sha256sum -c SHA256SUMS.txt
-          ! ldconfig -p | grep -q 'libfuse\.so\.2'
+          libs=$(ldconfig -p)
+          if [[ $libs == *libfuse.so.2* ]]; then
+            printf 'libfuse.so.2 must not be present for this check\n' >&2
+            exit 1
+          fi
           extract_run=$(mktemp -d)
           extract_tree=$(mktemp -d)
           trap 'rm -rf "$extract_run" "$extract_tree"' EXIT
@@ -165,8 +169,13 @@ jobs:
             cd "$extract_tree"
             "$appimage" --appimage-extract
           )
-          ! ldd "$extract_tree/squashfs-root/usr/bin/rustyrar-desktop" | grep -q 'not found'
-          ! ldd "$extract_tree/squashfs-root/usr/bin/rustyrar" | grep -q 'not found'
+          for bin in rustyrar-desktop rustyrar; do
+            links=$(ldd "$extract_tree/squashfs-root/usr/bin/$bin")
+            if [[ $links == *"not found"* ]]; then
+              printf 'missing libraries in AppImage %s:\n%s\n' "$bin" "$links" >&2
+              exit 1
+            fi
+          done
           printf 'RustyRAR AppImage CI round-trip payload\n' > "$extract_run/input.txt"
           (
             cd "$extract_run"

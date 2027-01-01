@@ -13,6 +13,7 @@ Requires:       libX11
 Requires:       mesa-libEGL
 Requires:       mesa-libGL
 Requires:       libxkbcommon
+Requires:       libxkbcommon-x11
 Recommends:     xdg-desktop-portal
 
 %description
