@@ -1365,15 +1365,20 @@ impl<'a> Extractor<'a> {
             return End::Outside;
         };
         let mut links = 0;
+        let mut seen: HashSet<PathBuf> = HashSet::new();
         while let Some(step) = todo.pop() {
             if step == Path::new("..") {
                 at.pop();
             } else if step != Path::new(".") {
                 at.push(step);
                 if let Ok(next) = fs::read_link(&at) {
+                    // The same link again on the way to the end.
+                    if !seen.insert(at.clone()) {
+                        return End::Circle;
+                    }
                     links += 1;
                     if links > MAX_LINKS {
-                        return End::Circle;
+                        return End::Deep;
                     }
                     let Some(next) = steps(&next) else {
                         return End::Outside;
@@ -1396,6 +1401,7 @@ enum End {
     Inside,
     Outside,
     Circle,
+    Deep,
 }
 
 impl End {
@@ -1404,6 +1410,7 @@ impl End {
             Self::Inside => "stays inside the destination",
             Self::Outside => "leads outside the destination",
             Self::Circle => "leads in a circle",
+            Self::Deep => "leads through too many links",
         }
     }
 }

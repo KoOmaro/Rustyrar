@@ -1,9 +1,9 @@
 //! Notes about links in a new archive that lead nowhere without the disk they come from.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
 
-use crate::formats::{InputItem, ItemKind, archive_name, report};
+use crate::formats::{InputItem, ItemKind, report};
 use crate::model::SkippedEntry;
 
 /// More links than any system follows on one path.
@@ -31,6 +31,9 @@ pub(super) fn report_links(items: &[InputItem], skipped: &mut Vec<SkippedEntry>)
                 format!("the link is stored, but its target '{shown}' is not in the archive")
             }
             End::Circle => format!("the link is stored, but its target '{shown}' leads in a circle"),
+            End::Deep => {
+                format!("the link is stored, but its target '{shown}' leads through too many links")
+            }
         };
         report(skipped, &item.archive_path, reason);
     }
@@ -41,27 +44,32 @@ enum End {
     Outside,
     Missing,
     Circle,
+    Deep,
 }
 
 /// Where the link `name` leads, step by step and through other links, as the system would go.
 fn follow(name: &str, target: &Path, kinds: &HashMap<&str, &ItemKind>) -> End {
-    /// The parts of a relative path, last one first, with the names that they have in an archive.
+    /// The parts of a relative path, last one first, as they are written in the target.
     fn steps(path: &Path) -> Option<Vec<String>> {
         let parts = path.components().rev().map(|part| match part {
             Component::RootDir | Component::Prefix(_) => None,
             Component::ParentDir => Some("..".to_owned()),
             Component::CurDir => Some(".".to_owned()),
-            Component::Normal(name) => Some(archive_name(Path::new(name)).0),
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
         });
         parts.collect()
     }
 
+    // A target that ends in `/` or `/.` has to be a folder, but `components()` drops that.
+    let shown = target.to_string_lossy();
+    let needs_dir = shown.ends_with('/') || shown.ends_with("/.");
     let mut at: Vec<String> = name.split('/').map(str::to_owned).collect();
     at.pop();
     let Some(mut todo) = steps(target) else {
         return End::Outside;
     };
     let mut links = 0;
+    let mut seen: HashSet<String> = HashSet::new();
     while let Some(step) = todo.pop() {
         match step.as_str() {
             "." => {}
@@ -72,12 +80,17 @@ fn follow(name: &str, target: &Path, kinds: &HashMap<&str, &ItemKind>) -> End {
             }
             _ => {
                 at.push(step);
-                match kinds.get(at.join("/").as_str()) {
+                let key = at.join("/");
+                match kinds.get(key.as_str()) {
                     None => return End::Missing,
                     Some(ItemKind::Symlink(next)) => {
+                        // The same link again on the way to the target of this one.
+                        if !seen.insert(key) {
+                            return End::Circle;
+                        }
                         links += 1;
                         if links > MAX_LINKS {
-                            return End::Circle;
+                            return End::Deep;
                         }
                         let Some(next) = steps(next) else {
                             return End::Outside;
@@ -92,7 +105,13 @@ fn follow(name: &str, target: &Path, kinds: &HashMap<&str, &ItemKind>) -> End {
         }
     }
     // The folder that everything is extracted to is no entry.
-    if at.is_empty() { End::Missing } else { End::Inside }
+    if at.is_empty() {
+        return End::Missing;
+    }
+    if needs_dir && !matches!(kinds.get(at.join("/").as_str()), Some(ItemKind::Dir)) {
+        return End::Missing;
+    }
+    End::Inside
 }
 
 #[cfg(all(test, unix))]
@@ -159,6 +178,8 @@ mod tests {
             ("absolute", "/etc/hosts", outside),
             ("absolute-inside", inside.as_str(), outside),
             ("below-a-file", "a.txt/x", missing),
+            ("slash-on-file", "a.txt/", missing),
+            ("dot-on-file", "a.txt/.", missing),
             ("beside", "../beside.txt", missing),
             ("circle", "circle", "leads in a circle"),
             ("circle-1", "circle-2", "leads in a circle"),
