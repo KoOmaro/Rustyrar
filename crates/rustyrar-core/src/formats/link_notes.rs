@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
 
-use crate::formats::{InputItem, ItemKind, report};
+use crate::formats::{InputItem, ItemKind, archive_name, report};
 use crate::model::SkippedEntry;
 
 /// More links than any system follows on one path.
@@ -49,13 +49,13 @@ enum End {
 
 /// Where the link `name` leads, step by step and through other links, as the system would go.
 fn follow(name: &str, target: &Path, kinds: &HashMap<&str, &ItemKind>) -> End {
-    /// The parts of a relative path, last one first, as they are written in the target.
+    /// The parts of a relative path, last one first, with the names that they have in an archive.
     fn steps(path: &Path) -> Option<Vec<String>> {
         let parts = path.components().rev().map(|part| match part {
             Component::RootDir | Component::Prefix(_) => None,
             Component::ParentDir => Some("..".to_owned()),
             Component::CurDir => Some(".".to_owned()),
-            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            Component::Normal(name) => Some(archive_name(Path::new(name)).0),
         });
         parts.collect()
     }
@@ -174,7 +174,7 @@ mod tests {
         let src = tmp.path().join("src");
         let inside = src.join("a.txt").to_str().unwrap().to_owned();
         let (outside, missing) = ("is outside the archive", "is not in the archive");
-        let all = [
+        let mut all = [
             ("absolute", "/etc/hosts", outside),
             ("absolute-inside", inside.as_str(), outside),
             ("below-a-file", "a.txt/x", missing),
@@ -189,6 +189,8 @@ mod tests {
             ("up", "../../../x", outside),
             ("via", "up/y", outside),
         ];
+        // The notes come sorted by name.
+        all.sort_by_key(|(name, _, _)| *name);
         for (name, target, _) in all {
             symlink(target, src.join(name)).unwrap();
         }
