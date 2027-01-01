@@ -1,12 +1,13 @@
-name: macOS Release (scheduled)
+# Manual retry: rebuilds the macOS universal DMG for a release and attaches it
+# to that release. Tagged releases build the DMG in release.yml. Use this
+# workflow only when the macOS build in a release failed or its DMG is missing.
+name: macOS Release (manual retry)
 
 on:
-  schedule:
-    - cron: "0 2 * * *"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build for (e.g. v0.3.17). Leave empty for the latest release."
+        description: "Release tag to rebuild (e.g. v0.3.22). Leave empty for the latest release."
         required: false
 
 permissions:
