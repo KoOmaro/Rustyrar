@@ -86,24 +86,7 @@ jobs:
             target/release/rustyrar.exe
           if-no-files-found: error
 
-  gate-macos:
-    runs-on: ubuntu-latest
-    outputs:
-      run_macos: ${{ steps.check.outputs.run_macos }}
-    steps:
-      - name: Check off-peak UTC hour
-        id: check
-        run: |
-          hour=$(date -u +%-H)
-          if [ "$hour" -ge 0 ] && [ "$hour" -le 5 ]; then
-            echo "run_macos=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run_macos=false" >> "$GITHUB_OUTPUT"
-          fi
-
   build-macos:
-    needs: [gate-macos]
-    if: needs.gate-macos.outputs.run_macos == 'true'
     runs-on: macos-latest
     continue-on-error: true
     steps:
@@ -160,7 +143,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [build-windows]
+    needs: [build-windows, build-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
