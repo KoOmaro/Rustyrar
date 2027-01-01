@@ -365,8 +365,8 @@ pub fn save_with_utf8_names(
 /// a staging dir, then re-compressed together with the new inputs) and swapped over the original
 /// only on success; on any error or cancellation the original is left untouched.
 ///
-/// An archive with links is an error, as they would not come back as links. So is one that cannot be
-/// unpacked completely, such as with two names that are the same on this disk.
+/// An archive that cannot be unpacked completely is an error, such as with a link that leads outside or
+/// two names that are the same on this disk. So is one with links on other systems than Unix.
 pub fn add_entries_to_archive(
     archive_path: &Path,
     inputs: &[PathBuf],
@@ -404,7 +404,9 @@ pub fn add_entries_to_archive(
         )));
     }
 
+    // Other systems than Unix unpack them as files.
     let link = match format {
+        _ if cfg!(unix) => None,
         ArchiveFormat::Zip => zip_fmt::first_link(archive_path)?,
         _ => sevenz_fmt::first_link(archive_path)?,
     };

@@ -9,9 +9,10 @@ use rustyrar_core::{
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 
@@ -39,6 +40,41 @@ impl Fixture {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, content).unwrap();
         path
+    }
+
+    /// Files whose names start in the same way, a script with its details, and a link.
+    fn source(&self) -> PathBuf {
+        for name in ["a", "ab", "d.txt", "d/x", "d/in/y", "d/in/yy"] {
+            self.write(&format!("src/{name}"), name.as_bytes());
+        }
+        self.write(&format!("src/{ODD}"), b"odd");
+        let script = self.write("src/d/run.sh", SCRIPT);
+        if !self.path("src/d/link").exists() {
+            symlink("run.sh", self.path("src/d/link")).unwrap();
+        }
+        for (path, mode) in [(script, 0o750), (self.path("src/d/in"), 0o700)] {
+            let file = File::open(path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(DATE.into()))
+                .unwrap();
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        self.path("src")
+    }
+
+    /// Everything in the source, packed by RustyRAR.
+    fn pack(
+        &self,
+        name: &str,
+        format: ArchiveFormat,
+        password: Option<&str>,
+    ) -> PathBuf {
+        let mut inputs: Vec<PathBuf> = fs::read_dir(self.source())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        inputs.sort();
+        self.pack_inputs(name, format, inputs, password)
     }
 
     fn pack_inputs(
@@ -265,6 +301,16 @@ fn assert_details(whole: &BTreeMap<String, Found>) {
     assert_eq!(script.content, SCRIPT);
     assert_eq!(whole[ODD].content, b"odd");
     assert!(whole.contains_key("d/in/yy"));
+}
+
+#[test]
+fn single_entry_keeps_details_in_own_formats() {
+    use ArchiveFormat::{SevenZ, Tar, TarGz, TarZst, Zip};
+    for format in [Zip, SevenZ, Tar, TarGz, TarZst] {
+        let fx = Fixture::new();
+        let archive = fx.pack(&format!("t.{}", format.extension()), format, None);
+        assert_details(&check(&archive, None, true));
+    }
 }
 
 fn assert_password_errors(archive: &Path, entry: &str) {

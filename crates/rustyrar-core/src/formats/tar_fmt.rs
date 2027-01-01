@@ -9,11 +9,12 @@ use tar::Builder;
 
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::{
-    ArchiveData, Cancellable, Ending, InputFile, InputItem, Inputs, Listed,
+    ArchiveData, Cancellable, Ending, InputFile, InputItem, Inputs, ItemKind, Listed,
     collect_input_items, format_unix_timestamp, from_io, input_error, make_entry,
     matches_selection, name_without_ending, reading_error,
     tar_entries::{TarEntry, TarReader},
     tar_sparse::{self, Sparse},
+    unix_seconds,
 };
 use crate::model::{
     ArchiveFormat, ArchiveListing, CompressionLevel, LinkKind, OperationSummary, PreviewContent,
@@ -289,7 +290,7 @@ pub fn create_tar_or_gz(
         ArchiveFormat::Tar | ArchiveFormat::TarGz => {
             let Inputs { items, total_bytes, mut skipped } =
                 collect_input_items(inputs, output_path, volume_size.is_some())?;
-            let file_count = items.iter().filter(|i| !i.is_dir).count() as u64;
+            let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
             tracker.set_totals(file_count, total_bytes);
 
             let sink = ArchiveSink::create(output_path, volume_size, overwrite)?;
@@ -336,22 +337,79 @@ pub fn write_tar_items<W: Write>(
         cancel.check()?;
         tracker.set_current_file(&item.archive_path);
         let path = item.disk_path.as_path();
-        if item.is_dir {
-            builder
-                .append_dir(&item.archive_path, path)
-                .map_err(|e| input_error(path, e))?;
-        } else {
-            let mut input = InputFile::open(path)?;
-            let mut header = tar::Header::new_gnu();
-            header.set_metadata(&input.metadata()?);
-            header.set_size(input.size());
-            let mut data = TrackedReader::new(&mut input, tracker, cancel);
-            builder.append_data(&mut header, &item.archive_path, &mut data)?;
-            input.report_changes(&item.archive_path, skipped)?;
-            tracker.inc_files(1);
+        let failed = |e| input_error(path, e);
+        match &item.kind {
+            ItemKind::Dir => {
+                let meta = fs::metadata(path).map_err(failed)?;
+                let mut header = tar_header(&meta, item, item.modified);
+                builder.append_data(&mut header, &item.archive_path, io::empty())?;
+            }
+            ItemKind::Symlink(target) => {
+                let meta = fs::symlink_metadata(path).map_err(failed)?;
+                let mut header = tar_header(&meta, item, item.modified);
+                // Also if something else has taken its place meanwhile.
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                append_symlink(builder, &mut header, &item.archive_path, target)?;
+                tracker.inc_files(1);
+            }
+            ItemKind::File => {
+                let mut input = InputFile::open(path)?;
+                let mut header = tar_header(&input.metadata()?, item, input.modified());
+                header.set_size(input.size());
+                let mut data = TrackedReader::new(&mut input, tracker, cancel);
+                builder.append_data(&mut header, &item.archive_path, &mut data)?;
+                input.report_changes(&item.archive_path, skipped)?;
+                tracker.inc_files(1);
+            }
         }
     }
     Ok(())
+}
+
+/// Like `Builder::append_link`, which rewrites targets such as `a//b/./c/`.
+fn append_symlink<W: Write>(
+    builder: &mut Builder<W>,
+    header: &mut tar::Header,
+    name: &str,
+    target: &Path,
+) -> io::Result<()> {
+    let target = target.as_os_str().as_encoded_bytes();
+    let room = header.as_old().linkname.len();
+    if target.len() > room {
+        // GNU's extension: an entry with the whole target goes before the link.
+        const LONG_NAME: &[u8] = b"././@LongLink";
+        let mut long = tar::Header::new_gnu();
+        long.as_old_mut().name[..LONG_NAME.len()].copy_from_slice(LONG_NAME);
+        long.set_entry_type(tar::EntryType::GNULongLink);
+        long.set_mode(0o644);
+        long.set_uid(0);
+        long.set_gid(0);
+        long.set_mtime(0);
+        // With a NUL at the end, as GNU tar writes it.
+        long.set_size(target.len() as u64 + 1);
+        long.set_cksum();
+        builder.append(&long, target.chain(&[0u8][..]))?;
+    }
+    header.set_link_name_literal(&target[..target.len().min(room)])?;
+    builder.append_data(header, name, io::empty())
+}
+
+fn tar_header(
+    meta: &fs::Metadata,
+    item: &InputItem,
+    modified: Option<SystemTime>,
+) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(meta);
+    // The entry type has the file type.
+    if let Some(mode) = item.mode {
+        header.set_mode(mode & 0o777);
+    }
+    if let Some(modified) = modified {
+        header.set_mtime(unix_seconds(modified));
+    }
+    header
 }
 
 pub fn extract_tar(
@@ -755,5 +813,43 @@ mod tests {
         damaged[second - 3 - 8] ^= 1;
         let reader = open(&damaged, usize::MAX, io::ErrorKind::Other);
         fails_for_good(reader, "damaged".to_owned());
+    }
+
+    /// It stays a link in the archive, and what comes after it can be read.
+    #[test]
+    fn a_link_that_becomes_a_file_does_no_harm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a");
+        fs::write(&path, [b'x'; 1000]).unwrap();
+        let item = |name: &str, kind| InputItem {
+            disk_path: path.clone(),
+            archive_path: name.to_owned(),
+            kind,
+            mode: None,
+            modified: None,
+            size: 0,
+        };
+        let items = [item("link", ItemKind::Symlink("target".into())), item("file", ItemKind::File)];
+        let mut builder = Builder::new(Vec::new());
+        let (tracker, cancel) = (ProgressTracker::noop("t"), CancelToken::new());
+        write_tar_items(&mut builder, &items, &mut Vec::new(), &tracker, &cancel).unwrap();
+
+        let data = builder.into_inner().unwrap();
+        let mut archive = tar::Archive::new(&data[..]);
+        let found: Vec<_> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.path().unwrap().into_owned(), entry.header().entry_type(), entry.size())
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("link".into(), tar::EntryType::Symlink, 0),
+                ("file".into(), tar::EntryType::Regular, 1000)
+            ]
+        );
     }
 }

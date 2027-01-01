@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;
@@ -27,6 +28,7 @@ fn skipped_entries_are_printed() {
     let dir = tmp.path();
     fs::create_dir(dir.join("src")).unwrap();
     fs::write(dir.join("src/a"), "a").unwrap();
+    symlink("../../secret", dir.join("src/outside")).unwrap();
     let made = Command::new("mkfifo")
         .arg(dir.join("src/pipe"))
         .status()
@@ -38,6 +40,8 @@ fn skipped_entries_are_printed() {
         printed.contains("\nnote: src/pipe: not a regular file\n"),
         "{printed}"
     );
+    let printed = stderr(dir, &["extract", "t.7z", "-o", "out"]);
+    assert!(printed.contains("\nnote: src/outside: "), "{printed}");
 }
 
 #[test]
@@ -135,7 +139,7 @@ fn modes_from_an_archive_are_limited_by_the_umask() {
         }
         fs::set_permissions(dir.join(name), fs::Permissions::from_mode(mode)).unwrap();
     }
-    for format in ["tar", "tar.gz"] {
+    for format in ["zip", "7z", "tar", "tar.gz"] {
         let archive = format!("t.{format}");
         stderr(dir, &["create", &archive, "src"]);
         for (umask, expected) in [

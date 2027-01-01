@@ -1,18 +1,19 @@
 use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
 use sevenz_rust2::{
     Archive, ArchiveEntry as Entry, ArchiveWriter, BlockDecoder, EncoderConfiguration,
-    EncoderMethod, Error as LibError, Password,
+    EncoderMethod, Error as LibError, NtTime, Password,
 };
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
+use std::time::SystemTime;
 
 use crate::RustyRarError;
 use crate::extract_out::{EntryMeta, Extractor};
 use crate::formats::sevenz_plan::physical_memory;
 use crate::formats::{
-    Cancellable, InputFile, Inputs, Listed, MAX_REFUSALS, Names,
+    Cancellable, InputFile, InputItem, Inputs, ItemKind, Listed, MAX_REFUSALS, Names,
     PASSWORD_CHECK_LEN,
     ReadProblem, TargetBudget,
     add_symlink, collect_input_items, refusal,
@@ -784,7 +785,7 @@ pub fn create_7z(
 
     let Inputs { items, total_bytes, mut skipped } =
         collect_input_items(inputs, output_path, volume_size.is_some())?;
-    let file_count = items.iter().filter(|i| !i.is_dir).count() as u64;
+    let file_count = items.iter().filter(|i| !i.is_dir()).count() as u64;
     tracker.set_totals(file_count, total_bytes);
 
     let sink = ArchiveSink::create(output_path, volume_size, overwrite)?;
@@ -803,16 +804,32 @@ pub fn create_7z(
     for item in items {
         cancel.check()?;
         tracker.set_current_file(&item.archive_path);
-        let entry = Entry::from_path(&item.disk_path, item.archive_path.clone());
-        if item.is_dir {
-            writer.push_archive_entry::<File>(entry, None).map_err(writing_error)?;
-        } else {
-            let mut input = InputFile::open(&item.disk_path)?;
-            let data = TrackedReader::new(&mut input, tracker, cancel);
-            writer.push_archive_entry(entry, Some(data)).map_err(writing_error)?;
-            input.report_changes(&item.archive_path, &mut skipped)?;
-            tracker.inc_files(1);
+        match &item.kind {
+            ItemKind::Dir => {
+                let entry = archive_entry(&item, item.modified);
+                writer.push_archive_entry::<File>(entry, None).map_err(writing_error)?;
+                continue;
+            }
+            // Like in a ZIP, its content is the target.
+            ItemKind::Symlink(target) => {
+                let target = target.to_str().ok_or_else(|| {
+                    RustyRarError::InvalidInput(format!(
+                        "the target of the link '{}' is not valid UTF-8",
+                        item.disk_path.display()
+                    ))
+                })?;
+                let entry = archive_entry(&item, item.modified);
+                writer.push_archive_entry(entry, Some(target.as_bytes())).map_err(writing_error)?;
+            }
+            ItemKind::File => {
+                let mut input = InputFile::open(&item.disk_path)?;
+                let entry = archive_entry(&item, input.modified());
+                let data = TrackedReader::new(&mut input, tracker, cancel);
+                writer.push_archive_entry(entry, Some(data)).map_err(writing_error)?;
+                input.report_changes(&item.archive_path, &mut skipped)?;
+            }
         }
+        tracker.inc_files(1);
     }
 
     let sink = writer.finish()?;
@@ -837,6 +854,29 @@ fn writing_error(err: LibError) -> RustyRarError {
         LibError::Io(e, _) => RustyRarError::Io(e),
         err => RustyRarError::SevenZ(err.to_string()),
     }
+}
+
+/// The entry with its details, but without its data.
+fn archive_entry(item: &InputItem, modified: Option<SystemTime>) -> Entry {
+    let name = item.archive_path.clone();
+    let mut entry = match item.kind {
+        // This would follow the link.
+        ItemKind::Symlink(_) => Entry::new_file(&name),
+        // It adds the dates of creation and of the last access.
+        _ => Entry::from_path(&item.disk_path, name),
+    };
+    entry.is_directory = item.is_dir();
+    entry.has_stream = !item.is_dir();
+    let modified = modified.and_then(|time| NtTime::try_from(time).ok());
+    entry.has_last_modified_date = modified.is_some();
+    entry.last_modified_date = modified.unwrap_or_default();
+    if let Some(mode) = item.mode {
+        // The attributes for a folder and for any other file.
+        let kind = if item.is_dir() { 0x10 } else { 0x20 };
+        entry.has_windows_attributes = true;
+        entry.windows_attributes = kind | UNIX_MODE | mode << 16;
+    }
+    entry
 }
 
 #[cfg(test)]
